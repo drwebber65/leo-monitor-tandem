@@ -39,6 +39,7 @@ FOLLOWER_BASE = "https://follower-service.mytwiistportal.com"
 USER_AGENT = "twiist insiight/1.0.2 CFNetwork/1568.100.1.2.3 Darwin/24.0.0"
 
 HISTORY_HOURS = 3       # how much history the office graph shows
+PREDICTION_HOURS = 3    # how much of Loop's forecast to publish (blob has ~6.5h)
 DELTA_MAX_GAP_S = 15 * 60
 
 # twiist sends either a name ("fortyFiveUp") or an arrow character ("↗").
@@ -261,6 +262,14 @@ def build_status(status, previous, tz, now):
     history = sorted({h[0]: h for h in history if h[0] >= cutoff}.values(),
                      key=lambda h: h[0], reverse=True)
 
+    # Forecast: Loop's predicted glucose from the package blob, published as
+    # [[epoch, mg/dL], ...] OLDEST first (the office graph expects that order),
+    # limited to the next PREDICTION_HOURS. Empty list if twiist sends none.
+    now_ts = int(now.timestamp())
+    prediction = [[TWIIST_EPOCH + ts, round(v / 100.0)]
+                  for ts, v in sorted(decode_blob(status.get("glucoseForecast"), 8, "<II"))
+                  if now_ts - 600 <= TWIIST_EPOCH + ts <= now_ts + PREDICTION_HOURS * 3600]
+
     delta = None
     if len(history) > 1 and history[0][0] - history[1][0] <= DELTA_MAX_GAP_S:
         delta = history[0][1] - history[1][1]
@@ -305,6 +314,7 @@ def build_status(status, previous, tz, now):
         "glucose_message": str(details.get("glucoseMessage") or ""),
         "gray_reason": str(details.get("ringGrayReason") or ""),
         "history": history,
+        "prediction": prediction,
     }
 
 
@@ -337,7 +347,7 @@ def main():
             if v is not None and v != "":
                 merged[k] = v
         status[key] = merged
-    for key in ("glucoseHistory", "activeInsulin"):
+    for key in ("glucoseHistory", "activeInsulin", "glucoseForecast"):
         if package_status.get(key):
             status[key] = package_status[key]
     have = {k: sorted(kk for kk, vv in (status.get(k) or {}).items() if vv not in (None, ""))
@@ -356,7 +366,7 @@ def main():
           f"battery={data['battery_pct']}% reservoir={data['reservoir']} "
           f"loop_closed={data['loop_closed']} loop_color={data['loop_color']} "
           f"glucose_message={data['glucose_message']!r} gray_reason={data['gray_reason']!r} "
-          f"history={len(data['history'])}")
+          f"history={len(data['history'])} prediction={len(data['prediction'])}")
 
 
 if __name__ == "__main__":

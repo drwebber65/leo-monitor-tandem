@@ -1,19 +1,22 @@
-"""One-time diagnostic: print the STRUCTURE of the twiist follower data.
+"""Diagnostic 2: decode the glucoseForecast blob and print its LAYOUT only.
 
-Run logs in this repo are public, so this prints key names, types, and
-lengths only. Scalar values are never printed. Look for keys flagged
-with >>> (predict / forecast / future / eventual / projected).
+Run logs are public, so this prints counts, spacing and timing offsets
+(minutes relative to now) - no glucose values. glucoseHistory is decoded
+the same way as a control, since its format is already known.
 """
+import base64
 import json
 import os
-import sys
+import struct
+import time
 import urllib.error
 import urllib.request
+import zlib
 
 REGION = "us-east-1"
 CLIENT_ID = "65ev2vbkr2mle7uu4cqkn7ohgl"
 BASE = "https://follower-service.mytwiistportal.com"
-HINTS = ("predict", "forecast", "future", "eventual", "projected", "proj")
+EPOCH_2008 = 1199145600  # 2008-01-01 00:00:00 UTC
 
 
 def http(url, data=None, headers=None):
@@ -40,7 +43,6 @@ def login(user, pw):
 
 
 def get(path, tokens):
-    """Try the ID token first, then the access token."""
     last = None
     for key in ("IdToken", "AccessToken"):
         try:
@@ -52,60 +54,48 @@ def get(path, tokens):
     raise last
 
 
-def describe(node, path="$", depth=0, out=None):
-    out = out if out is not None else []
-    flag = ">>> " if any(h in path.lower() for h in HINTS) else "    "
-    if isinstance(node, dict):
-        out.append(f"{flag}{path}: object, {len(node)} keys")
-        for k, v in node.items():
-            describe(v, f"{path}.{k}", depth + 1, out)
-    elif isinstance(node, list):
-        out.append(f"{flag}{path}: array, len={len(node)}")
-        if node:
-            describe(node[0], f"{path}[0]", depth + 1, out)
-    elif isinstance(node, str):
-        kind = "long string (possible encoded blob)" if len(node) > 60 else "string"
-        out.append(f"{flag}{path}: {kind}, len={len(node)}")
-    else:
-        out.append(f"{flag}{path}: {type(node).__name__}")
-    return out
+def decode_blob(b64):
+    raw = base64.b64decode(b64)
+    for wbits in (-15, 15, 31):
+        try:
+            return zlib.decompress(raw, wbits), wbits
+        except zlib.error:
+            pass
+    return raw, None  # maybe not compressed at all
 
 
-def find_ids(node):
-    """Heuristic: collect id-like values from the overviews response."""
-    found = []
-    if isinstance(node, dict):
-        for k, v in node.items():
-            if k.lower() in ("id", "pwdid", "patientid", "userid", "followeeid") and isinstance(v, (str, int)):
-                found.append(str(v))
-            else:
-                found += find_ids(v)
-    elif isinstance(node, list):
-        for v in node:
-            found += find_ids(v)
-    return found
+def analyze(name, b64, now):
+    print(f"--- {name} ---")
+    data, wbits = decode_blob(b64)
+    print(f"base64 len {len(b64)}, decoded {len(data)} bytes, zlib wbits={wbits}")
+    print(f"length % 8 = {len(data) % 8}, % 6 = {len(data) % 6}, % 12 = {len(data) % 12}")
+    any_ok = False
+    if len(data) % 8 == 0 and data:
+        n = len(data) // 8
+        for endian in "<>":
+            recs = [struct.unpack(endian + "II", data[i * 8:i * 8 + 8]) for i in range(n)]
+            ts = [EPOCH_2008 + r[0] for r in recs]
+            vals = [r[1] / 100 for r in recs]
+            ts_ok = all(now - 6 * 3600 < t < now + 12 * 3600 for t in ts)
+            v_ok = all(10 <= v <= 700 for v in vals)
+            diffs = sorted(set(ts[i + 1] - ts[i] for i in range(n - 1)))[:6]
+            asc = all(ts[i + 1] >= ts[i] for i in range(n - 1))
+            print(f"  8-byte u32 pairs, endian '{endian}': records={n}, "
+                  f"first={round((ts[0] - now) / 60)} min, last={round((ts[-1] - now) / 60)} min vs now, "
+                  f"ascending={asc}, step seconds={diffs}, timestamps plausible={ts_ok}, values plausible={v_ok}")
+            any_ok = any_ok or (ts_ok and v_ok)
+    if not any_ok:
+        print("  No 8-byte layout fit. First 16 bytes (hex):", data[:16].hex())
 
 
 def main():
     tokens = login(os.environ["TWIIST_USERNAME"], os.environ["TWIIST_PASSWORD"])
-
     overviews = get("/pwd/overviews", tokens)
-    print("=== /pwd/overviews structure ===")
-    print("\n".join(describe(overviews)))
-
-    ids = find_ids(overviews)
-    if not ids:
-        print("\nCould not find an id in overviews; copy the ID lookup from fetch_twiist_status.py.")
-        sys.exit(1)
-
-    package = get(f"/pwd/{ids[0]}/package", tokens)
-    print("\n=== /pwd/<id>/package structure ===")
-    lines = describe(package)
-    print("\n".join(lines))
-
-    hits = [l for l in lines if l.startswith(">>>")]
-    print("\n=== Possible prediction fields ===")
-    print("\n".join(hits) if hits else "none matched by name (check long encoded blobs above)")
+    pwd_id = overviews[0]["pwdId"]
+    status = get(f"/pwd/{pwd_id}/package", tokens)["status"]
+    now = int(time.time())
+    analyze("glucoseHistory (control)", status["glucoseHistory"]["data"], now)
+    analyze("glucoseForecast", status["glucoseForecast"]["data"], now)
 
 
 if __name__ == "__main__":
